@@ -1,8 +1,9 @@
 import json
 from pathlib import Path
 from typing import Dict, List, Optional
-from datetime import datetime
-import sqlite3
+
+from db import DB_PATH, get_connection
+from utils import generate_session_id
 
 # ===== CONFIGURAÇÃO AVANÇADA =====
 class IAMConfig:
@@ -63,21 +64,18 @@ class IAMConfig:
 class ContextAnalyzer:
     """Analisa e extrai informações importantes do contexto"""
     
-    def __init__(self, db_path: str = "iam_memory.db"):
+    def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
     
     def analyze_conversation(self, session_id: str = "default") -> Dict:
         """Analisa uma conversa para extrair padrões"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute(
-            "SELECT role, message FROM chat_history WHERE session_id = ? ORDER BY id",
-            (session_id,)
-        )
-        
-        messages = cursor.fetchall()
-        conn.close()
+        with get_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT role, message FROM chat_history WHERE session_id = ? ORDER BY id",
+                (session_id,),
+            )
+            messages = cursor.fetchall()
         
         analysis = {
             "total_messages": len(messages),
@@ -149,64 +147,53 @@ class InformationExtractor:
 class SessionManager:
     """Gerencia múltiplas sessões de conversa"""
     
-    def __init__(self, db_path: str = "iam_memory.db"):
+    def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
     
     def create_session(self, session_name: str = None) -> str:
         """Cria uma nova sessão"""
-        session_id = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        session_id = generate_session_id()
         
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO sessions (session_id, summary) VALUES (?, ?)",
-            (session_id, session_name or "")
-        )
-        conn.commit()
-        conn.close()
+        with get_connection(self.db_path) as conn:
+            conn.cursor().execute(
+                "INSERT INTO sessions (session_id, summary) VALUES (?, ?)",
+                (session_id, session_name or ""),
+            )
         
         return session_id
     
     def list_sessions(self) -> List[Dict]:
         """Lista todas as sessões"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT session_id, created_at, summary FROM sessions ORDER BY created_at DESC"
-        )
-        
-        sessions = [
-            {
-                "id": row[0],
-                "created_at": row[1],
-                "summary": row[2] or "Sem resumo"
-            }
-            for row in cursor.fetchall()
-        ]
-        
-        conn.close()
-        return sessions
+        with get_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT session_id, created_at, summary FROM sessions ORDER BY created_at DESC"
+            )
+            return [
+                {
+                    "id": row[0],
+                    "created_at": row[1],
+                    "summary": row[2] or "Sem resumo",
+                }
+                for row in cursor.fetchall()
+            ]
     
     def get_session_messages(self, session_id: str) -> List[Dict]:
         """Recupera todas as mensagens de uma sessão"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT role, message, timestamp FROM chat_history WHERE session_id = ? ORDER BY id",
-            (session_id,)
-        )
-        
-        messages = [
-            {
-                "role": row[0],
-                "message": row[1],
-                "timestamp": row[2]
-            }
-            for row in cursor.fetchall()
-        ]
-        
-        conn.close()
-        return messages
+        with get_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT role, message, timestamp FROM chat_history WHERE session_id = ? ORDER BY id",
+                (session_id,),
+            )
+            return [
+                {
+                    "role": row[0],
+                    "message": row[1],
+                    "timestamp": row[2],
+                }
+                for row in cursor.fetchall()
+            ]
     
     def export_session(self, session_id: str, format: str = "json") -> str:
         """Exporta uma sessão em diferentes formatos"""

@@ -5,10 +5,10 @@ Visualiza, exporta e gerencia conversas armazenadas
 """
 
 import sys
-from pathlib import Path
-from IAMconfig import SessionManager, ContextAnalyzer, IAMConfig
 import json
 from datetime import datetime
+
+from IAMconfig import SessionManager, ContextAnalyzer, IAMConfig
 
 
 class SessionManagerCLI:

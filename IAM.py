@@ -1,19 +1,18 @@
 import requests
 import json
-import subprocess
-import sqlite3
-from datetime import datetime
-from pathlib import Path
-import os
-from typing import List, Dict, Tuple
+from typing import List, Dict
+
+from db import DB_PATH, get_connection, upsert, fetch_single_value, fetch_key_value_pairs
+from IAMconfig import IAMConfig
+from utils import generate_session_id
 
 # ===== CONFIG =====
-MODEL = "I.A.M"
-ASSISTANT_NAME = "I.A.M"
-OLLAMA_URL = "http://localhost:11434/api/generate"
-DB_PATH = "iam_memory.db"
-CONTEXT_LIMIT = 4000  # tokens de contexto máximo
-MAX_HISTORY_MESSAGES = 20  # máximo de mensagens a manter
+_config = IAMConfig()
+MODEL = _config.get("model", "I.A.M")
+ASSISTANT_NAME = _config.get("assistant_name", "I.A.M")
+OLLAMA_URL = _config.get("ollama_url", "http://localhost:11434/api/generate")
+CONTEXT_LIMIT = _config.get("memory.context_limit", 4000)
+MAX_HISTORY_MESSAGES = _config.get("memory.max_history", 20)
 
 # ===== DATABASE SETUP =====
 class MemoryManager:
@@ -23,84 +22,72 @@ class MemoryManager:
 
     def init_db(self):
         """Inicializa o banco de dados com as tabelas necessárias"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
+        with get_connection(self.db_path) as conn:
+            cursor = conn.cursor()
 
-        # Tabela de histórico de chat
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS chat_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                role TEXT NOT NULL,
-                message TEXT NOT NULL,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                session_id TEXT
-            )
-        """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS chat_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    role TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    session_id TEXT
+                )
+            """)
 
-        # Tabela de memória de longo prazo (fatos importantes)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS long_term_memory (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                key TEXT UNIQUE NOT NULL,
-                value TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS long_term_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key TEXT UNIQUE NOT NULL,
+                    value TEXT NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Tabela de contexto do usuário (preferências, nomes, etc)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS user_context (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                context_key TEXT UNIQUE NOT NULL,
-                context_value TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS user_context (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    context_key TEXT UNIQUE NOT NULL,
+                    context_value TEXT NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Tabela de sessões
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT UNIQUE NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                summary TEXT
-            )
-        """)
-
-        conn.commit()
-        conn.close()
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT UNIQUE NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    summary TEXT
+                )
+            """)
 
     def save_message(self, role: str, message: str, session_id: str = "default"):
         """Salva uma mensagem no histórico"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO chat_history (role, message, session_id) VALUES (?, ?, ?)",
-            (role, message, session_id)
-        )
-        conn.commit()
-        conn.close()
+        with get_connection(self.db_path) as conn:
+            conn.cursor().execute(
+                "INSERT INTO chat_history (role, message, session_id) VALUES (?, ?, ?)",
+                (role, message, session_id),
+            )
 
     def get_chat_history(self, limit: int = MAX_HISTORY_MESSAGES, session_id: str = "default") -> List[Dict]:
         """Recupera o histórico de chat"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            """SELECT role, message, timestamp FROM chat_history 
-               WHERE session_id = ? 
-               ORDER BY id ASC
-               LIMIT ?""",
-            (session_id, limit)
-        )
-        messages = [
-            {"role": row[0], "message": row[1], "timestamp": row[2]}
-            for row in cursor.fetchall()
-        ]
-        conn.close()
-        return messages
+        with get_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT role, message, timestamp FROM chat_history
+                   WHERE session_id = ?
+                   ORDER BY id ASC
+                   LIMIT ?""",
+                (session_id, limit),
+            )
+            return [
+                {"role": row[0], "message": row[1], "timestamp": row[2]}
+                for row in cursor.fetchall()
+            ]
 
     def get_recent_context(self, limit: int = 5, session_id: str = "default") -> str:
         """Recupera o contexto recente formatado para o prompt"""
@@ -113,92 +100,43 @@ class MemoryManager:
 
     def save_fact(self, key: str, value: str):
         """Salva um fato importante na memória de longo prazo"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                "INSERT INTO long_term_memory (key, value) VALUES (?, ?)",
-                (key, value)
-            )
-        except sqlite3.IntegrityError:
-            cursor.execute(
-                "UPDATE long_term_memory SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?",
-                (value, key)
-            )
-        conn.commit()
-        conn.close()
+        upsert(self.db_path, "long_term_memory", "key", "value", key, value)
 
     def get_fact(self, key: str) -> str:
         """Recupera um fato da memória de longo prazo"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT value FROM long_term_memory WHERE key = ?", (key,))
-        result = cursor.fetchone()
-        conn.close()
-        return result[0] if result else None
+        return fetch_single_value(self.db_path, "long_term_memory", "value", "key", key)
 
     def get_all_facts(self) -> Dict[str, str]:
         """Recupera todos os fatos armazenados"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT key, value FROM long_term_memory")
-        facts = {row[0]: row[1] for row in cursor.fetchall()}
-        conn.close()
-        return facts
+        return fetch_key_value_pairs(self.db_path, "long_term_memory", "key", "value")
 
     def save_user_context(self, key: str, value: str):
         """Salva contexto do usuário (preferências, nome, etc)"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                "INSERT INTO user_context (context_key, context_value) VALUES (?, ?)",
-                (key, value)
-            )
-        except sqlite3.IntegrityError:
-            cursor.execute(
-                "UPDATE user_context SET context_value = ?, updated_at = CURRENT_TIMESTAMP WHERE context_key = ?",
-                (value, key)
-            )
-        conn.commit()
-        conn.close()
+        upsert(self.db_path, "user_context", "context_key", "context_value", key, value)
 
     def get_user_context(self, key: str) -> str:
         """Recupera contexto do usuário"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT context_value FROM user_context WHERE context_key = ?", (key,))
-        result = cursor.fetchone()
-        conn.close()
-        return result[0] if result else None
+        return fetch_single_value(self.db_path, "user_context", "context_value", "context_key", key)
 
     def get_all_user_context(self) -> Dict[str, str]:
         """Recupera todo o contexto do usuário"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT context_key, context_value FROM user_context")
-        context = {row[0]: row[1] for row in cursor.fetchall()}
-        conn.close()
-        return context
+        return fetch_key_value_pairs(self.db_path, "user_context", "context_key", "context_value")
 
     def clear_chat_history(self, session_id: str = "default"):
         """Limpa o histórico de chat"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM chat_history WHERE session_id = ?", (session_id,))
-        conn.commit()
-        conn.close()
+        with get_connection(self.db_path) as conn:
+            conn.cursor().execute(
+                "DELETE FROM chat_history WHERE session_id = ?", (session_id,)
+            )
 
     def clear_all_memory(self):
         """Limpa tudo (use com cuidado!)"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM chat_history")
-        cursor.execute("DELETE FROM long_term_memory")
-        cursor.execute("DELETE FROM user_context")
-        cursor.execute("DELETE FROM sessions")
-        conn.commit()
-        conn.close()
+        with get_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM chat_history")
+            cursor.execute("DELETE FROM long_term_memory")
+            cursor.execute("DELETE FROM user_context")
+            cursor.execute("DELETE FROM sessions")
 
 
 # ===== OLLAMA STREAMING =====
@@ -356,7 +294,7 @@ def handle_special_commands(user_input: str, memory_manager: MemoryManager, sess
 # ===== LOOP PRINCIPAL =====
 def main():
     memory_manager = MemoryManager()
-    session_id = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    session_id = generate_session_id()
     
     print(f"\n{'='*60}")
     print(f"{ASSISTANT_NAME} online!")
