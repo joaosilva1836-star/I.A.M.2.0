@@ -1,25 +1,29 @@
 import requests
 import json
-import subprocess
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 import os
+import stat
 from typing import List, Dict, Tuple
 
 # ===== CONFIG =====
-MODEL = "I.A.M"
-ASSISTANT_NAME = "I.A.M"
-OLLAMA_URL = "http://localhost:11434/api/generate"
-DB_PATH = "iam_memory.db"
+MODEL = os.getenv("IAM_MODEL", "I.A.M")
+ASSISTANT_NAME = os.getenv("IAM_ASSISTANT_NAME", "I.A.M")
+OLLAMA_URL = os.getenv("IAM_OLLAMA_URL", "http://localhost:11434/api/generate")
+DB_PATH = os.getenv("IAM_DB_PATH", "iam_memory.db")
 CONTEXT_LIMIT = 4000  # tokens de contexto máximo
 MAX_HISTORY_MESSAGES = 20  # máximo de mensagens a manter
+MAX_INPUT_LENGTH = 10000  # comprimento máximo de entrada do usuário
+MAX_KEY_LENGTH = 200  # comprimento máximo de chaves
+REQUEST_TIMEOUT = 60  # timeout para requisições HTTP em segundos
 
 # ===== DATABASE SETUP =====
 class MemoryManager:
     def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
         self.init_db()
+        self._secure_db_permissions()
 
     def init_db(self):
         """Inicializa o banco de dados com as tabelas necessárias"""
@@ -73,8 +77,15 @@ class MemoryManager:
         conn.commit()
         conn.close()
 
+    def _secure_db_permissions(self):
+        """Define permissões restritivas no arquivo do banco de dados"""
+        if Path(self.db_path).exists():
+            os.chmod(self.db_path, stat.S_IRUSR | stat.S_IWUSR)  # 600: owner only
+
     def save_message(self, role: str, message: str, session_id: str = "default"):
         """Salva uma mensagem no histórico"""
+        if len(message) > MAX_INPUT_LENGTH:
+            message = message[:MAX_INPUT_LENGTH]
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         cursor.execute(
@@ -113,6 +124,10 @@ class MemoryManager:
 
     def save_fact(self, key: str, value: str):
         """Salva um fato importante na memória de longo prazo"""
+        if len(key) > MAX_KEY_LENGTH:
+            key = key[:MAX_KEY_LENGTH]
+        if len(value) > MAX_INPUT_LENGTH:
+            value = value[:MAX_INPUT_LENGTH]
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         try:
@@ -148,6 +163,10 @@ class MemoryManager:
 
     def save_user_context(self, key: str, value: str):
         """Salva contexto do usuário (preferências, nome, etc)"""
+        if len(key) > MAX_KEY_LENGTH:
+            key = key[:MAX_KEY_LENGTH]
+        if len(value) > MAX_INPUT_LENGTH:
+            value = value[:MAX_INPUT_LENGTH]
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         try:
@@ -235,11 +254,23 @@ def stream_ollama(prompt: str, memory_manager: MemoryManager, session_id: str = 
         f"Usuário: {prompt}\n{ASSISTANT_NAME}:"
     )
 
-    response = requests.post(
-        OLLAMA_URL,
-        json={"model": MODEL, "prompt": full_prompt, "stream": True},
-        stream=True
-    )
+    try:
+        response = requests.post(
+            OLLAMA_URL,
+            json={"model": MODEL, "prompt": full_prompt, "stream": True},
+            stream=True,
+            timeout=REQUEST_TIMEOUT
+        )
+        response.raise_for_status()
+    except requests.exceptions.Timeout:
+        print("\n[Erro: tempo limite de conexão excedido]")
+        return ""
+    except requests.exceptions.ConnectionError:
+        print("\n[Erro: não foi possível conectar ao Ollama]")
+        return ""
+    except requests.exceptions.HTTPError as e:
+        print(f"\n[Erro HTTP: {e.response.status_code}]")
+        return ""
 
     buffer = ""
     print(f"{ASSISTANT_NAME}: ", end="", flush=True)
@@ -263,9 +294,11 @@ def stream_ollama(prompt: str, memory_manager: MemoryManager, session_id: str = 
         
         return buffer
         
-    except Exception as e:
-        print(f"\n[Erro ao processar resposta: {e}]")
-        return ""
+    except requests.exceptions.ChunkedEncodingError:
+        print("\n[Erro: conexão interrompida durante streaming]")
+        if buffer:
+            memory_manager.save_message("assistant", buffer.strip(), session_id)
+        return buffer
 
 
 # ===== COMANDOS ESPECIAIS =====
@@ -377,6 +410,10 @@ def main():
             if user_input.lower() in ["sair", "exit"]:
                 print(f"\n{ASSISTANT_NAME}: I.A.M desligando...")
                 break
+            
+            if len(user_input) > MAX_INPUT_LENGTH:
+                print(f"[Entrada muito longa. Máximo: {MAX_INPUT_LENGTH} caracteres]")
+                continue
             
             # Salva a mensagem do usuário
             memory_manager.save_message("user", user_input, session_id)
