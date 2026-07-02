@@ -1,8 +1,11 @@
 import json
+import logging
 from pathlib import Path
 from typing import Dict, List, Optional
 from datetime import datetime
 import sqlite3
+
+logger = logging.getLogger(__name__)
 
 # ===== CONFIGURAÇÃO AVANÇADA =====
 class IAMConfig:
@@ -38,14 +41,31 @@ class IAMConfig:
     def load(self) -> Dict:
         """Carrega configuração do arquivo ou usa padrão"""
         if Path(self.CONFIG_FILE).exists():
-            with open(self.CONFIG_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
+            try:
+                with open(self.CONFIG_FILE, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except json.JSONDecodeError as e:
+                logger.error(
+                    "Arquivo de configuração '%s' contém JSON inválido: %s. "
+                    "Usando configuração padrão.",
+                    self.CONFIG_FILE, e
+                )
+            except OSError as e:
+                logger.error(
+                    "Falha ao ler arquivo de configuração '%s': %s. "
+                    "Usando configuração padrão.",
+                    self.CONFIG_FILE, e
+                )
         return self.DEFAULT_CONFIG
     
     def save(self):
         """Salva configuração no arquivo"""
-        with open(self.CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(self.config, f, ensure_ascii=False, indent=2)
+        try:
+            with open(self.CONFIG_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self.config, f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            logger.error("Falha ao salvar configuração em '%s': %s", self.CONFIG_FILE, e)
+            raise
     
     def get(self, key: str, default=None):
         """Obtém valor de configuração"""
@@ -69,15 +89,20 @@ class ContextAnalyzer:
     def analyze_conversation(self, session_id: str = "default") -> Dict:
         """Analisa uma conversa para extrair padrões"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute(
-            "SELECT role, message FROM chat_history WHERE session_id = ? ORDER BY id",
-            (session_id,)
-        )
-        
-        messages = cursor.fetchall()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            
+            cursor.execute(
+                "SELECT role, message FROM chat_history WHERE session_id = ? ORDER BY id",
+                (session_id,)
+            )
+            
+            messages = cursor.fetchall()
+        except sqlite3.Error as e:
+            logger.error("Falha ao analisar conversa da sessão '%s': %s", session_id, e)
+            raise
+        finally:
+            conn.close()
         
         analysis = {
             "total_messages": len(messages),
@@ -157,56 +182,69 @@ class SessionManager:
         session_id = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO sessions (session_id, summary) VALUES (?, ?)",
-            (session_id, session_name or "")
-        )
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO sessions (session_id, summary) VALUES (?, ?)",
+                (session_id, session_name or "")
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Falha ao criar sessão '%s': %s", session_id, e)
+            raise
+        finally:
+            conn.close()
         
         return session_id
     
     def list_sessions(self) -> List[Dict]:
         """Lista todas as sessões"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT session_id, created_at, summary FROM sessions ORDER BY created_at DESC"
-        )
-        
-        sessions = [
-            {
-                "id": row[0],
-                "created_at": row[1],
-                "summary": row[2] or "Sem resumo"
-            }
-            for row in cursor.fetchall()
-        ]
-        
-        conn.close()
-        return sessions
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT session_id, created_at, summary FROM sessions ORDER BY created_at DESC"
+            )
+            
+            sessions = [
+                {
+                    "id": row[0],
+                    "created_at": row[1],
+                    "summary": row[2] or "Sem resumo"
+                }
+                for row in cursor.fetchall()
+            ]
+            return sessions
+        except sqlite3.Error as e:
+            logger.error("Falha ao listar sessões: %s", e)
+            raise
+        finally:
+            conn.close()
     
     def get_session_messages(self, session_id: str) -> List[Dict]:
         """Recupera todas as mensagens de uma sessão"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT role, message, timestamp FROM chat_history WHERE session_id = ? ORDER BY id",
-            (session_id,)
-        )
-        
-        messages = [
-            {
-                "role": row[0],
-                "message": row[1],
-                "timestamp": row[2]
-            }
-            for row in cursor.fetchall()
-        ]
-        
-        conn.close()
-        return messages
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT role, message, timestamp FROM chat_history WHERE session_id = ? ORDER BY id",
+                (session_id,)
+            )
+            
+            messages = [
+                {
+                    "role": row[0],
+                    "message": row[1],
+                    "timestamp": row[2]
+                }
+                for row in cursor.fetchall()
+            ]
+            return messages
+        except sqlite3.Error as e:
+            logger.error("Falha ao recuperar mensagens da sessão '%s': %s", session_id, e)
+            raise
+        finally:
+            conn.close()
     
     def export_session(self, session_id: str, format: str = "json") -> str:
         """Exporta uma sessão em diferentes formatos"""
