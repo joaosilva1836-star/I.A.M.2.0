@@ -1,0 +1,43 @@
+# Database files (contain user conversation history)
+*.db
+*.db-journal
+*.db-wal
+
+# Configuration files (may contain sensitive settings)
+iam_config.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Session exports (may contain private conversations)
+export_*.json
+export_*.txt
+export_*.md
+
+# Environment files
+.env
+.env.local
+.env.production
