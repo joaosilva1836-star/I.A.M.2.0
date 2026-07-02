@@ -2,10 +2,13 @@ import requests
 import json
 import subprocess
 import sqlite3
+import logging
 from datetime import datetime
 from pathlib import Path
 import os
 from typing import List, Dict, Tuple
+
+logger = logging.getLogger(__name__)
 
 # ===== CONFIG =====
 MODEL = "I.A.M"
@@ -23,84 +26,99 @@ class MemoryManager:
 
     def init_db(self):
         """Inicializa o banco de dados com as tabelas necessárias"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
+        try:
+            conn = sqlite3.connect(self.db_path)
+        except sqlite3.Error as e:
+            raise RuntimeError(f"Falha ao conectar ao banco de dados '{self.db_path}': {e}") from e
+        try:
+            cursor = conn.cursor()
 
-        # Tabela de histórico de chat
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS chat_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                role TEXT NOT NULL,
-                message TEXT NOT NULL,
-                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                session_id TEXT
-            )
-        """)
+            # Tabela de histórico de chat
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS chat_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    role TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    session_id TEXT
+                )
+            """)
 
-        # Tabela de memória de longo prazo (fatos importantes)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS long_term_memory (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                key TEXT UNIQUE NOT NULL,
-                value TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            # Tabela de memória de longo prazo (fatos importantes)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS long_term_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key TEXT UNIQUE NOT NULL,
+                    value TEXT NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Tabela de contexto do usuário (preferências, nomes, etc)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS user_context (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                context_key TEXT UNIQUE NOT NULL,
-                context_value TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            # Tabela de contexto do usuário (preferências, nomes, etc)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS user_context (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    context_key TEXT UNIQUE NOT NULL,
+                    context_value TEXT NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Tabela de sessões
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT UNIQUE NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                summary TEXT
-            )
-        """)
+            # Tabela de sessões
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT UNIQUE NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    summary TEXT
+                )
+            """)
 
-        conn.commit()
-        conn.close()
+            conn.commit()
+        finally:
+            conn.close()
 
     def save_message(self, role: str, message: str, session_id: str = "default"):
         """Salva uma mensagem no histórico"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO chat_history (role, message, session_id) VALUES (?, ?, ?)",
-            (role, message, session_id)
-        )
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO chat_history (role, message, session_id) VALUES (?, ?, ?)",
+                (role, message, session_id)
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Falha ao salvar mensagem: %s", e)
+            raise
+        finally:
+            conn.close()
 
     def get_chat_history(self, limit: int = MAX_HISTORY_MESSAGES, session_id: str = "default") -> List[Dict]:
         """Recupera o histórico de chat"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            """SELECT role, message, timestamp FROM chat_history 
-               WHERE session_id = ? 
-               ORDER BY id ASC
-               LIMIT ?""",
-            (session_id, limit)
-        )
-        messages = [
-            {"role": row[0], "message": row[1], "timestamp": row[2]}
-            for row in cursor.fetchall()
-        ]
-        conn.close()
-        return messages
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT role, message, timestamp FROM chat_history 
+                   WHERE session_id = ? 
+                   ORDER BY id ASC
+                   LIMIT ?""",
+                (session_id, limit)
+            )
+            messages = [
+                {"role": row[0], "message": row[1], "timestamp": row[2]}
+                for row in cursor.fetchall()
+            ]
+            return messages
+        except sqlite3.Error as e:
+            logger.error("Falha ao recuperar histórico: %s", e)
+            raise
+        finally:
+            conn.close()
 
     def get_recent_context(self, limit: int = 5, session_id: str = "default") -> str:
         """Recupera o contexto recente formatado para o prompt"""
@@ -114,91 +132,131 @@ class MemoryManager:
     def save_fact(self, key: str, value: str):
         """Salva um fato importante na memória de longo prazo"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
         try:
-            cursor.execute(
-                "INSERT INTO long_term_memory (key, value) VALUES (?, ?)",
-                (key, value)
-            )
-        except sqlite3.IntegrityError:
-            cursor.execute(
-                "UPDATE long_term_memory SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?",
-                (value, key)
-            )
-        conn.commit()
-        conn.close()
+            cursor = conn.cursor()
+            try:
+                cursor.execute(
+                    "INSERT INTO long_term_memory (key, value) VALUES (?, ?)",
+                    (key, value)
+                )
+            except sqlite3.IntegrityError:
+                cursor.execute(
+                    "UPDATE long_term_memory SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?",
+                    (value, key)
+                )
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Falha ao salvar fato '%s': %s", key, e)
+            raise
+        finally:
+            conn.close()
 
     def get_fact(self, key: str) -> str:
         """Recupera um fato da memória de longo prazo"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT value FROM long_term_memory WHERE key = ?", (key,))
-        result = cursor.fetchone()
-        conn.close()
-        return result[0] if result else None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT value FROM long_term_memory WHERE key = ?", (key,))
+            result = cursor.fetchone()
+            return result[0] if result else None
+        except sqlite3.Error as e:
+            logger.error("Falha ao recuperar fato '%s': %s", key, e)
+            raise
+        finally:
+            conn.close()
 
     def get_all_facts(self) -> Dict[str, str]:
         """Recupera todos os fatos armazenados"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT key, value FROM long_term_memory")
-        facts = {row[0]: row[1] for row in cursor.fetchall()}
-        conn.close()
-        return facts
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT key, value FROM long_term_memory")
+            facts = {row[0]: row[1] for row in cursor.fetchall()}
+            return facts
+        except sqlite3.Error as e:
+            logger.error("Falha ao recuperar fatos: %s", e)
+            raise
+        finally:
+            conn.close()
 
     def save_user_context(self, key: str, value: str):
         """Salva contexto do usuário (preferências, nome, etc)"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
         try:
-            cursor.execute(
-                "INSERT INTO user_context (context_key, context_value) VALUES (?, ?)",
-                (key, value)
-            )
-        except sqlite3.IntegrityError:
-            cursor.execute(
-                "UPDATE user_context SET context_value = ?, updated_at = CURRENT_TIMESTAMP WHERE context_key = ?",
-                (value, key)
-            )
-        conn.commit()
-        conn.close()
+            cursor = conn.cursor()
+            try:
+                cursor.execute(
+                    "INSERT INTO user_context (context_key, context_value) VALUES (?, ?)",
+                    (key, value)
+                )
+            except sqlite3.IntegrityError:
+                cursor.execute(
+                    "UPDATE user_context SET context_value = ?, updated_at = CURRENT_TIMESTAMP WHERE context_key = ?",
+                    (value, key)
+                )
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Falha ao salvar contexto '%s': %s", key, e)
+            raise
+        finally:
+            conn.close()
 
     def get_user_context(self, key: str) -> str:
         """Recupera contexto do usuário"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT context_value FROM user_context WHERE context_key = ?", (key,))
-        result = cursor.fetchone()
-        conn.close()
-        return result[0] if result else None
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT context_value FROM user_context WHERE context_key = ?", (key,))
+            result = cursor.fetchone()
+            return result[0] if result else None
+        except sqlite3.Error as e:
+            logger.error("Falha ao recuperar contexto '%s': %s", key, e)
+            raise
+        finally:
+            conn.close()
 
     def get_all_user_context(self) -> Dict[str, str]:
         """Recupera todo o contexto do usuário"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("SELECT context_key, context_value FROM user_context")
-        context = {row[0]: row[1] for row in cursor.fetchall()}
-        conn.close()
-        return context
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT context_key, context_value FROM user_context")
+            context = {row[0]: row[1] for row in cursor.fetchall()}
+            return context
+        except sqlite3.Error as e:
+            logger.error("Falha ao recuperar contexto do usuário: %s", e)
+            raise
+        finally:
+            conn.close()
 
     def clear_chat_history(self, session_id: str = "default"):
         """Limpa o histórico de chat"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM chat_history WHERE session_id = ?", (session_id,))
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM chat_history WHERE session_id = ?", (session_id,))
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Falha ao limpar histórico da sessão '%s': %s", session_id, e)
+            raise
+        finally:
+            conn.close()
 
     def clear_all_memory(self):
         """Limpa tudo (use com cuidado!)"""
         conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM chat_history")
-        cursor.execute("DELETE FROM long_term_memory")
-        cursor.execute("DELETE FROM user_context")
-        cursor.execute("DELETE FROM sessions")
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM chat_history")
+            cursor.execute("DELETE FROM long_term_memory")
+            cursor.execute("DELETE FROM user_context")
+            cursor.execute("DELETE FROM sessions")
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error("Falha ao limpar memória: %s", e)
+            raise
+        finally:
+            conn.close()
 
 
 # ===== OLLAMA STREAMING =====
@@ -235,11 +293,26 @@ def stream_ollama(prompt: str, memory_manager: MemoryManager, session_id: str = 
         f"Usuário: {prompt}\n{ASSISTANT_NAME}:"
     )
 
-    response = requests.post(
-        OLLAMA_URL,
-        json={"model": MODEL, "prompt": full_prompt, "stream": True},
-        stream=True
-    )
+    try:
+        response = requests.post(
+            OLLAMA_URL,
+            json={"model": MODEL, "prompt": full_prompt, "stream": True},
+            stream=True,
+            timeout=30
+        )
+        response.raise_for_status()
+    except requests.ConnectionError:
+        print(f"\n[Erro: Não foi possível conectar ao Ollama em {OLLAMA_URL}. Verifique se está em execução.]")
+        return None
+    except requests.Timeout:
+        print(f"\n[Erro: Tempo limite excedido ao conectar ao Ollama.]")
+        return None
+    except requests.HTTPError as e:
+        print(f"\n[Erro HTTP do Ollama: {e.response.status_code} - {e.response.text[:200]}]")
+        return None
+    except requests.RequestException as e:
+        print(f"\n[Erro de rede ao contactar Ollama: {e}]")
+        return None
 
     buffer = ""
     print(f"{ASSISTANT_NAME}: ", end="", flush=True)
@@ -250,7 +323,8 @@ def stream_ollama(prompt: str, memory_manager: MemoryManager, session_id: str = 
                 try:
                     data = json.loads(line.decode("utf-8"))
                     token = data.get("response", "")
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    logger.warning("Falha ao decodificar linha da resposta: %s", e)
                     continue
 
                 print(token, end="", flush=True)
@@ -263,9 +337,13 @@ def stream_ollama(prompt: str, memory_manager: MemoryManager, session_id: str = 
         
         return buffer
         
+    except requests.ConnectionError as e:
+        print(f"\n[Erro: Conexão perdida durante streaming: {e}]")
+        return None
     except Exception as e:
+        logger.error("Erro inesperado ao processar resposta: %s", e, exc_info=True)
         print(f"\n[Erro ao processar resposta: {e}]")
-        return ""
+        return None
 
 
 # ===== COMANDOS ESPECIAIS =====
@@ -280,7 +358,9 @@ def handle_special_commands(user_input: str, memory_manager: MemoryManager, sess
             value = " ".join(parts[2:])
             memory_manager.save_fact(key, value)
             print(f"✓ Lembrado: {key} = {value}")
-            return True
+        else:
+            print("Uso: !lembrar <chave> <valor>")
+        return True
     
     elif user_input.startswith("!memorizar"):
         # Formato: !memorizar chave_contexto valor
@@ -290,7 +370,9 @@ def handle_special_commands(user_input: str, memory_manager: MemoryManager, sess
             value = " ".join(parts[2:])
             memory_manager.save_user_context(key, value)
             print(f"✓ Memorizado: {key} = {value}")
-            return True
+        else:
+            print("Uso: !memorizar <chave> <valor>")
+        return True
     
     elif user_input.startswith("!fatos"):
         # Mostra todos os fatos armazenados

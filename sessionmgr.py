@@ -4,11 +4,14 @@ Gerenciador de Sessões para I.A.M
 Visualiza, exporta e gerencia conversas armazenadas
 """
 
+import logging
 import sys
 from pathlib import Path
 from IAMconfig import SessionManager, ContextAnalyzer, IAMConfig
 import json
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 
 class SessionManagerCLI:
@@ -87,8 +90,12 @@ class SessionManagerCLI:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"export_{timestamp}.{format if format != 'markdown' else 'md'}"
         
-        with open(filename, 'w', encoding='utf-8') as f:
-            f.write(content)
+        try:
+            with open(filename, 'w', encoding='utf-8') as f:
+                f.write(content)
+        except OSError as e:
+            print(f"Erro ao salvar arquivo '{filename}': {e}")
+            return
         
         print(f"✓ Sessão exportada para '{filename}'")
     
@@ -225,6 +232,7 @@ def main():
             manager.show_help()
     
     except Exception as e:
+        logger.error("Erro ao executar comando '%s': %s", command, e, exc_info=True)
         print(f"Erro: {e}")
 
 
